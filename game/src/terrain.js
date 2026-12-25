@@ -1,157 +1,214 @@
-// Terrain painter: the whole vale is painted once onto an offscreen canvas at
-// half scale, then blitted per frame. The minimap reuses the same painting,
-// so the map always matches the world the player is crossing.
-import { WORLD, ROADS, RIVER, LAKE, PEAK, LANDMARKS, coastLineY, elevation, makeRng, clamp } from './world-data.js';
+// Saffron Vale — terrain.js
+// Analytic heightfield shared by the mesh and gameplay, vertex-coloured ground,
+// animated water, shore foam and the dirt roads that stitch the four regions.
+'use strict';
+var SV = window.SV = window.SV || {};
 
-export const PAINT_SCALE = 0.5;
-const S = PAINT_SCALE;
+// Deterministic RNG so scatter and screenshots are stable between loads.
+SV.rng = function (seed) {
+  var s = (seed >>> 0) || 1;
+  return function () {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+};
+SV.clamp = function (v, a, b) { return v < a ? a : (v > b ? b : v); };
+SV.lerp = function (a, b, t) { return a + (b - a) * t; };
+SV.smooth = function (a, b, v) {
+  var t = SV.clamp((v - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+SV.dist2 = function (x1, z1, x2, z2) { var dx = x1 - x2, dz = z1 - z2; return dx * dx + dz * dz; };
 
-function pathThrough(ctx, pts) {
-  ctx.beginPath(); ctx.moveTo(pts[0][0] * S, pts[0][1] * S);
-  for (let i = 1; i < pts.length - 1; i++) {
-    const mx = (pts[i][0] + pts[i + 1][0]) / 2 * S, my = (pts[i][1] + pts[i + 1][1]) / 2 * S;
-    ctx.quadraticCurveTo(pts[i][0] * S, pts[i][1] * S, mx, my);
-  }
-  ctx.lineTo(pts[pts.length - 1][0] * S, pts[pts.length - 1][1] * S);
+// Landmarks. World is 1200 x 1200 metres; x east, z south.
+SV.PLACES = {
+  depot:    { x: -398, z: 338, name: 'Oil Depot' },
+  village:  { x: -215, z: 150, name: 'Saffron Village' },
+  beacon1:  { x: -158, z: 96,  name: 'Village Beacon' },
+  dock:     { x: 196,  z: 372, name: 'Tobin\'s Dock' },
+  beacon2:  { x: 472,  z: 468, name: 'Lighthouse Beacon' },
+  camp:     { x: 206,  z: -128, name: 'Warden\'s Camp' },
+  beacon3:  { x: 438,  z: -336, name: 'Marsh Beacon' },
+  peak:     { x: -300, z: -428, name: 'Aurora Peak' },
+  mirrors: [
+    { x: 252, z: -186 },
+    { x: 348, z: -252 },
+    { x: 372, z: -372 }
+  ]
+};
+SV.WATER_Y = 1.1;
+
+function gauss(x, z, cx, cz, sigma, amp) {
+  var d2 = SV.dist2(x, z, cx, cz);
+  return amp * Math.exp(-d2 / (2 * sigma * sigma));
 }
-function blob(ctx, x, y, rx, ry, color, alpha = 1) {
-  ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = color;
-  ctx.beginPath(); ctx.ellipse(x * S, y * S, rx * S, ry * S, 0, 0, 6.284); ctx.fill(); ctx.restore();
-}
 
-export function paintTerrain(seed = 1) {
-  const cv = document.createElement('canvas');
-  cv.width = WORLD.w * S; cv.height = WORLD.h * S;
-  const ctx = cv.getContext('2d'), rng = makeRng(seed + 77);
+// The one height function: mesh, feet, wheels and hull all read this.
+SV.height = function (x, z) {
+  var h = 11
+    + 4.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 - 0.6)
+    + 2.6 * Math.sin(x * 0.023 - z * 0.017)
+    + 1.4 * Math.sin(x * 0.055 + z * 0.041);
+  // Aurora Peak, visible from everywhere, plus its northern shoulder ridge.
+  h += gauss(x, z, -300, -428, 172, 194);
+  h += gauss(x, z, -520, -330, 190, 62);
+  h += gauss(x, z, -80, -520, 230, 58);
+  h += gauss(x, z, 120, -470, 200, 34);
+  // Eastern hills rolling down to the marsh.
+  h += gauss(x, z, 540, -60, 210, 30);
+  h += gauss(x, z, 60, 60, 260, 12);
+  // The sea takes the south and south-east.
+  h -= SV.smooth(250, 560, z) * 34;
+  h -= SV.smooth(300, 620, x) * SV.smooth(60, 420, z) * 22;
+  // Lighthouse island.
+  h += gauss(x, z, 472, 468, 86, 30);
+  h += gauss(x, z, 330, 520, 60, 9);   // sailing rocks with a little land
+  h += gauss(x, z, 560, 330, 55, 8);
+  // Marsh basin: low, flat, wet.
+  var marsh = 1 - SV.smooth(150, 300, Math.sqrt(SV.dist2(x, z, 350, -260)));
+  h = SV.lerp(h, 2.6 + 0.7 * Math.sin(x * 0.05) * Math.cos(z * 0.045), marsh * 0.92);
+  // Village plateau and saffron flats.
+  var vil = 1 - SV.smooth(120, 250, Math.sqrt(SV.dist2(x, z, -240, 180)));
+  h = SV.lerp(h, 13.5 + 0.5 * Math.sin(x * 0.03), vil * 0.9);
+  var depot = 1 - SV.smooth(60, 150, Math.sqrt(SV.dist2(x, z, -400, 340)));
+  h = SV.lerp(h, 12.5, depot * 0.85);
+  // Dock shore shelf so the boat sits in water beside walkable land.
+  var dock = 1 - SV.smooth(50, 140, Math.sqrt(SV.dist2(x, z, 196, 372)));
+  h = SV.lerp(h, 3.2, dock * 0.8);
+  // Peak summit pad for the final beacon.
+  var summit = 1 - SV.smooth(14, 60, Math.sqrt(SV.dist2(x, z, -300, -428)));
+  h = SV.lerp(h, 186, summit * 0.75);
+  return h;
+};
+SV.slope = function (x, z) {
+  var e = 2.2;
+  var dx = SV.height(x + e, z) - SV.height(x - e, z);
+  var dz = SV.height(x, z + e) - SV.height(x, z - e);
+  return Math.sqrt(dx * dx + dz * dz) / (2 * e);
+};
 
-  // Base meadow with a north-cool to south-warm gradient.
-  const base = ctx.createLinearGradient(0, 0, 0, cv.height);
-  base.addColorStop(0, '#5d8a52'); base.addColorStop(0.45, '#79a75c');
-  base.addColorStop(0.8, '#93b464'); base.addColorStop(1, '#a8ba6d');
-  ctx.fillStyle = base; ctx.fillRect(0, 0, cv.width, cv.height);
+var C = function (hex) { return new THREE.Color(hex); };
+SV.groundColor = function (x, z, h, slope, out) {
+  // Region tints first, then height/slope overrides.
+  var marsh = 1 - SV.smooth(150, 300, Math.sqrt(SV.dist2(x, z, 350, -260)));
+  var fields = 1 - SV.smooth(90, 230, Math.sqrt(SV.dist2(x, z, -320, 270)));
+  out.copy(C(0x69a84f));                                   // meadow green
+  out.lerp(C(0x8fbf57), 0.5 + 0.5 * Math.sin(x * 0.021 + z * 0.013));
+  out.lerp(C(0xd9a441), fields * 0.55);                    // saffron gold earth
+  out.lerp(C(0x477a66), marsh * 0.85);                     // marsh teal mud
+  out.lerp(C(0xe6cf9a), SV.smooth(4.5, 1.8, h) * 0.9);     // sand at the shore
+  out.lerp(C(0x2e5d63), SV.smooth(1.6, -2, h) * 0.8);      // seabed
+  out.lerp(C(0x7a7268), SV.smooth(0.55, 1.05, slope));     // bare rock
+  out.lerp(C(0xf4f7ff), SV.smooth(102, 148, h));            // snowline
+  out.lerp(C(0xffffff), SV.smooth(150, 185, h));
+  var n = 0.94 + 0.1 * Math.sin(x * 0.31 + z * 0.27) * Math.sin(x * 0.07 - z * 0.11);
+  out.multiplyScalar(n);
+  return out;
+};
 
-  // Painterly grass patches and dry clearings.
-  const patchCols = ['#6f9d55', '#86b364', '#9cbb6a', '#7aa85e', '#a9bd72', '#679352'];
-  for (let i = 0; i < 2600; i++) {
-    const x = rng() * WORLD.w, y = rng() * WORLD.h;
-    if (elevation(x, y) > 0.75) continue;
-    blob(ctx, x, y, 26 + rng() * 90, 14 + rng() * 44, patchCols[Math.floor(rng() * patchCols.length)], 0.35 + rng() * 0.4);
+SV.buildTerrain = function (scene) {
+  var SIZE = 1500, SEG = 220;
+  var geo = new THREE.PlaneGeometry(SIZE, SIZE, SEG, SEG);
+  geo.rotateX(-Math.PI / 2);
+  var pos = geo.attributes.position;
+  var colors = new Float32Array(pos.count * 3);
+  var col = new THREE.Color();
+  for (var i = 0; i < pos.count; i++) {
+    var x = pos.getX(i), z = pos.getZ(i);
+    var h = SV.height(x, z);
+    // Beyond the playable vale the land falls away into sea and haze.
+    var rim = Math.max(Math.abs(x), Math.abs(z));
+    if (rim > 610) h = SV.lerp(h, -14, SV.smooth(610, 740, rim));
+    pos.setY(i, h);
+    SV.groundColor(x, z, h, SV.slope(x, z), col);
+    colors[i * 3] = col.r; colors[i * 3 + 1] = col.g; colors[i * 3 + 2] = col.b;
   }
-  // Forest floor under Pinewatch and the north ridge.
-  for (let i = 0; i < 420; i++) {
-    const x = 620 + (rng() - 0.5) * 1250, y = 520 + (rng() - 0.5) * 880;
-    blob(ctx, x, y, 40 + rng() * 80, 24 + rng() * 46, rng() < 0.5 ? '#476f45' : '#527a4a', 0.5);
-  }
-  for (let i = 0; i < 260; i++) blob(ctx, rng() * WORLD.w, rng() * 620, 46 + rng() * 90, 26 + rng() * 50, '#557f4e', 0.4);
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+  var mat = new THREE.MeshLambertMaterial({ vertexColors: true });
+  var mesh = new THREE.Mesh(geo, mat);
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  return mesh;
+};
 
-  // Amber wheat fields and orchard rows near the mill and coast.
-  const fields = [[820,1010,300,170,-0.2],[1230,950,260,150,0.15],[700,1500,280,180,0.1],
-    [1720,1900,320,170,-0.12],[2050,620,300,160,0.2],[420,1250,240,150,-0.3]];
-  for (const [x, y, w, h, rot] of fields) {
-    ctx.save(); ctx.translate(x * S, y * S); ctx.rotate(rot);
-    ctx.fillStyle = '#d9a94e'; ctx.fillRect(-w / 2 * S, -h / 2 * S, w * S, h * S);
-    ctx.strokeStyle = 'rgba(146,102,32,.55)'; ctx.lineWidth = 2;
-    for (let lx = -w / 2; lx < w / 2; lx += 22) { ctx.beginPath(); ctx.moveTo(lx * S, -h / 2 * S); ctx.lineTo(lx * S, h / 2 * S); ctx.stroke(); }
-    ctx.strokeStyle = '#8a6420'; ctx.lineWidth = 3; ctx.strokeRect(-w / 2 * S, -h / 2 * S, w * S, h * S);
-    ctx.restore();
+SV.buildWater = function (scene) {
+  // Canvas wave texture, scrolled in two directions for a living surface.
+  var cv = document.createElement('canvas'); cv.width = cv.height = 256;
+  var g = cv.getContext('2d');
+  g.fillStyle = '#1d6f8e'; g.fillRect(0, 0, 256, 256);
+  var rnd = SV.rng(77);
+  for (var i = 0; i < 260; i++) {
+    g.strokeStyle = 'rgba(190,240,255,' + (0.05 + rnd() * 0.16) + ')';
+    g.lineWidth = 1 + rnd() * 2;
+    var y = rnd() * 256, x = rnd() * 256, len = 14 + rnd() * 46;
+    g.beginPath(); g.moveTo(x, y);
+    g.quadraticCurveTo(x + len / 2, y - 3 - rnd() * 4, x + len, y);
+    g.stroke();
   }
-  ctx.save(); ctx.translate(1250 * S, 2050 * S); ctx.rotate(0.08);
-  ctx.fillStyle = '#7fae57'; ctx.fillRect(-210 * S, -150 * S, 420 * S, 300 * S);
-  ctx.strokeStyle = 'rgba(70,110,50,.6)'; ctx.lineWidth = 3;
-  for (let lx = -200; lx <= 200; lx += 40) { ctx.beginPath(); ctx.moveTo(lx * S, -150 * S); ctx.lineTo(lx * S, 150 * S); ctx.stroke(); }
-  ctx.restore();
+  var tex = new THREE.CanvasTexture(cv);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(46, 46);
+  var mat = new THREE.MeshPhongMaterial({
+    map: tex, color: 0x6fa9c4, transparent: true, opacity: 0.9,
+    shininess: 140, specular: 0xbfeaff
+  });
+  var water = new THREE.Mesh(new THREE.PlaneGeometry(2600, 2600), mat);
+  water.rotation.x = -Math.PI / 2;
+  water.position.y = SV.WATER_Y;
+  scene.add(water);
 
-  // Frostcap: rocky cone, shaded facets, snow cap, scree apron.
-  for (let ring = 9; ring >= 1; ring--) {
-    const r = PEAK.r * ring / 9, t = ring / 9;
-    const col = t > 0.72 ? '#7d8b74' : t > 0.45 ? '#8b9078' : t > 0.25 ? '#9aa0a4' : '#eef3f6';
-    ctx.fillStyle = col; ctx.beginPath();
-    for (let a = 0; a <= 6.284; a += 0.22) {
-      const wob = 1 + 0.16 * Math.sin(a * 5 + ring * 1.7) + 0.08 * Math.sin(a * 11 + ring);
-      const px = (PEAK.x + Math.cos(a) * r * wob) * S, py = (PEAK.y + Math.sin(a) * r * 0.86 * wob) * S;
-      a === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+  // Shore foam: flattened white ellipses wherever the land meets the water.
+  var foamGeo = new THREE.CircleGeometry(2.6, 10);
+  foamGeo.rotateX(-Math.PI / 2);
+  var foamMat = new THREE.MeshBasicMaterial({ color: 0xf4fbff, transparent: true, opacity: 0.5, depthWrite: false });
+  var spots = [];
+  var r2 = SV.rng(1234);
+  for (var k = 0; k < 9000 && spots.length < 700; k++) {
+    var fx = -620 + r2() * 1240, fz = 120 + r2() * 520;
+    var fh = SV.height(fx, fz);
+    if (fh > 0.2 && fh < 2.4) spots.push([fx, fz]);
+  }
+  var foam = new THREE.InstancedMesh(foamGeo, foamMat, Math.max(spots.length, 1));
+  var m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), v = new THREE.Vector3(), sc = new THREE.Vector3();
+  spots.forEach(function (p, idx) {
+    e.set(0, r2() * Math.PI, 0); q.setFromEuler(e);
+    v.set(p[0], SV.WATER_Y + 0.06, p[1]);
+    sc.set(0.7 + r2() * 1.6, 1, 0.35 + r2() * 0.6);
+    m.compose(v, q, sc);
+    foam.setMatrixAt(idx, m);
+  });
+  foam.count = spots.length;
+  scene.add(foam);
+  return { water: water, tex: tex, foam: foam };
+};
+
+// A dirt road ribbon draped over the heightfield through the given waypoints.
+SV.buildRoad = function (scene, points, width, color) {
+  var curve = new THREE.CatmullRomCurve3(points.map(function (p) {
+    return new THREE.Vector3(p[0], 0, p[1]);
+  }));
+  var N = Math.max(24, points.length * 22);
+  var verts = [], idx = [];
+  for (var i = 0; i <= N; i++) {
+    var t = i / N;
+    var p = curve.getPoint(t), tan = curve.getTangent(t);
+    var nx = -tan.z, nz = tan.x;
+    var nl = Math.sqrt(nx * nx + nz * nz) || 1; nx /= nl; nz /= nl;
+    var w = width / 2;
+    var lx = p.x + nx * w, lz = p.z + nz * w, rx = p.x - nx * w, rz = p.z - nz * w;
+    verts.push(lx, SV.height(lx, lz) + 0.32, lz, rx, SV.height(rx, rz) + 0.32, rz);
+    if (i < N) {
+      var a = i * 2;
+      idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
     }
-    ctx.closePath(); ctx.fill();
   }
-  ctx.strokeStyle = 'rgba(90,105,120,.5)'; ctx.lineWidth = 2.5;
-  for (let i = 0; i < 14; i++) {
-    const a = rng() * 6.28;
-    ctx.beginPath(); ctx.moveTo(PEAK.x * S, PEAK.y * S);
-    ctx.lineTo((PEAK.x + Math.cos(a) * PEAK.r * 0.62) * S, (PEAK.y + Math.sin(a) * PEAK.r * 0.54) * S); ctx.stroke();
-  }
-  // Tower hill: warm knoll so the landmark reads from far away.
-  blob(ctx, 1500, 1420, 430, 330, '#8fb464', 0.8); blob(ctx, 1500, 1420, 280, 210, '#a4bf6c', 0.8);
-  blob(ctx, 1500, 1420, 150, 112, '#b7c977', 0.9);
-
-  // Sea and sandy coast.
-  ctx.beginPath(); ctx.moveTo(0, WORLD.h * S);
-  for (let x = 0; x <= WORLD.w; x += 60) ctx.lineTo(x * S, (coastLineY(x) + 26) * S);
-  ctx.lineTo(WORLD.w * S, WORLD.h * S); ctx.closePath();
-  const sea = ctx.createLinearGradient(0, 2100 * S, 0, WORLD.h * S);
-  sea.addColorStop(0, '#57b8c4'); sea.addColorStop(0.35, '#2f93b8'); sea.addColorStop(1, '#1d6f9e');
-  ctx.fillStyle = sea; ctx.fill();
-  ctx.beginPath();
-  for (let x = 0; x <= WORLD.w; x += 60) { const y = coastLineY(x); x === 0 ? ctx.moveTo(x * S, y * S) : ctx.lineTo(x * S, y * S); }
-  ctx.strokeStyle = '#ecd9a0'; ctx.lineWidth = 30 * S * 2; ctx.lineCap = 'round'; ctx.stroke();
-  ctx.strokeStyle = 'rgba(255,255,255,.75)'; ctx.lineWidth = 3;
-  for (let i = 0; i < 90; i++) {
-    const x = rng() * WORLD.w, y = coastLineY(x) + 50 + rng() * 190;
-    ctx.beginPath(); ctx.arc(x * S, y * S, (10 + rng() * 26) * S, 3.4, 6.0); ctx.stroke();
-  }
-
-  // River and Mirror Lake, with pale banks.
-  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-  pathThrough(ctx, RIVER); ctx.strokeStyle = '#e4d29a'; ctx.lineWidth = 118 * S; ctx.stroke();
-  pathThrough(ctx, RIVER); ctx.strokeStyle = '#4fa8c8'; ctx.lineWidth = 92 * S; ctx.stroke();
-  pathThrough(ctx, RIVER); ctx.strokeStyle = '#79c6dc'; ctx.lineWidth = 46 * S; ctx.stroke();
-  blob(ctx, LAKE.x, LAKE.y, LAKE.rx + 34, LAKE.ry + 30, '#e4d29a');
-  const lakeGrad = ctx.createRadialGradient((LAKE.x - 120) * S, (LAKE.y - 90) * S, 40, LAKE.x * S, LAKE.y * S, LAKE.rx * S);
-  lakeGrad.addColorStop(0, '#8fd4e2'); lakeGrad.addColorStop(0.6, '#4fa8c8'); lakeGrad.addColorStop(1, '#2f86b4');
-  ctx.fillStyle = lakeGrad; ctx.beginPath(); ctx.ellipse(LAKE.x * S, LAKE.y * S, LAKE.rx * S, LAKE.ry * S, 0, 0, 6.284); ctx.fill();
-  ctx.strokeStyle = 'rgba(255,255,255,.65)'; ctx.lineWidth = 2.5;
-  for (let i = 0; i < 46; i++) {
-    const a = rng() * 6.28, rr = Math.sqrt(rng()) * 0.85;
-    const x = LAKE.x + Math.cos(a) * LAKE.rx * rr, y = LAKE.y + Math.sin(a) * LAKE.ry * rr;
-    ctx.beginPath(); ctx.moveTo((x - 22) * S, y * S); ctx.lineTo((x + 22 + rng() * 30) * S, y * S); ctx.stroke();
-  }
-  // Shrine islet in the lake.
-  blob(ctx, LAKE.x, LAKE.y, 92, 66, '#a9bd72'); blob(ctx, LAKE.x, LAKE.y, 62, 44, '#c2cd84');
-
-  // Dirt roads: dark edge, pale tread, wheel ruts, centre dashes on the main loop.
-  for (const road of ROADS) {
-    pathThrough(ctx, road); ctx.strokeStyle = '#9a7a4a'; ctx.lineWidth = 54 * S; ctx.stroke();
-    pathThrough(ctx, road); ctx.strokeStyle = '#dcbf8a'; ctx.lineWidth = 42 * S; ctx.stroke();
-    pathThrough(ctx, road); ctx.strokeStyle = 'rgba(160,124,72,.65)'; ctx.lineWidth = 5 * S;
-    ctx.setLineDash([26 * S, 30 * S]); ctx.stroke(); ctx.setLineDash([]);
-  }
-  // Reed Bridge planks over the river crossing.
-  ctx.save(); ctx.translate(2020 * S, 1120 * S); ctx.rotate(0.72);
-  ctx.fillStyle = '#8a5a34'; ctx.fillRect(-95 * S, -34 * S, 190 * S, 68 * S);
-  ctx.fillStyle = '#a87344';
-  for (let i = -8; i <= 8; i++) ctx.fillRect((i * 11 - 4) * S, -32 * S, 8 * S, 64 * S);
-  ctx.fillStyle = '#6e4525'; ctx.fillRect(-95 * S, -38 * S, 190 * S, 7 * S); ctx.fillRect(-95 * S, 31 * S, 190 * S, 7 * S);
-  ctx.restore();
-  // Village plaza and landmark aprons.
-  blob(ctx, 520, 2050, 215, 160, '#e0c48e', 0.95); blob(ctx, 1500, 1420, 120, 92, '#e0c48e', 0.9);
-  blob(ctx, 980, 820, 130, 96, '#e0c48e', 0.85); blob(ctx, 2980, 1980, 190, 140, '#cfc39a', 0.9);
-
-  // Soft vignette of darker grass at the world rim so edges read as "vale wall".
-  const rim = ctx.createRadialGradient(cv.width / 2, cv.height / 2, cv.height * 0.42, cv.width / 2, cv.height / 2, cv.width * 0.62);
-  rim.addColorStop(0, 'rgba(30,60,40,0)'); rim.addColorStop(1, 'rgba(30,60,40,.34)');
-  ctx.fillStyle = rim; ctx.fillRect(0, 0, cv.width, cv.height);
-  return cv;
-}
-
-// Draw the visible slice of the painted vale.
-export function drawTerrain(ctx, paint, cam, viewW, viewH) {
-  const sx = clamp((cam.x - viewW / 2 / cam.zoom) * S, 0, paint.width - 1);
-  const sy = clamp((cam.y - viewH / 2 / cam.zoom) * S, 0, paint.height - 1);
-  const sw = Math.min(paint.width - sx, viewW / cam.zoom * S), sh = Math.min(paint.height - sy, viewH / cam.zoom * S);
-  const dx = (sx / S - (cam.x - viewW / 2 / cam.zoom)) * cam.zoom;
-  const dy = (sy / S - (cam.y - viewH / 2 / cam.zoom)) * cam.zoom;
-  ctx.fillStyle = '#3f6d4e'; ctx.fillRect(0, 0, viewW, viewH);
-  ctx.imageSmoothingEnabled = true;
-  ctx.drawImage(paint, sx, sy, sw, sh, dx, dy, sw / S * cam.zoom, sh / S * cam.zoom);
-}
-
-export { LANDMARKS };
+  var geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  var mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: color, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1 }));
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  return curve;
+};
